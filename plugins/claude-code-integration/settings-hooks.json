@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__claude-in-chrome__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 PLUGIN_DIR/hooks/browser-sentinel.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
