@@ -25,7 +25,6 @@ execute, Phase 2 (process_*_result) accepts the JS output and processes it.
 from __future__ import annotations
 
 import json
-import sys
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -43,6 +42,7 @@ from iris.batch.compiler import compile_batch
 from iris.batch.executor import prepare_execution, finalize_execution
 from iris.lessons.browser_schema import BrowserLesson
 from iris.lessons.recorder import RecordingSession
+from iris.lessons.storage import LessonStore
 
 
 # --- Server state ---
@@ -58,17 +58,25 @@ class IrisState:
     page_map: Optional[PageMap] = None
     recording: Optional[RecordingSession] = None
     plans: dict = field(default_factory=dict)  # plan_id -> BatchPlan
+    lesson_store: Optional[LessonStore] = None
     _plan_counter: int = 0
 
     def next_plan_id(self) -> str:
         self._plan_counter += 1
         return f"plan_{self._plan_counter}"
 
+    def get_lesson_store(self) -> LessonStore:
+        """Get or create the lesson store."""
+        if self.lesson_store is None:
+            self.lesson_store = LessonStore()
+        return self.lesson_store
+
     def reset(self):
         """Reset all state. Useful for testing."""
         self.page_map = None
         self.recording = None
         self.plans.clear()
+        self.lesson_store = None
         self._plan_counter = 0
 
 
@@ -276,13 +284,19 @@ def _handle_iris_match(args: dict) -> dict:
     if not lesson_name:
         return {"error": "lesson_name is required"}
 
-    # TODO: Load lesson from storage by name. For now, accept lesson_steps directly.
+    # Try loading lesson from storage, fall back to direct lesson_steps
     lesson_steps = args.get("lesson_steps", [])
     if not lesson_steps:
-        return {
-            "error": f"Lesson '{lesson_name}' not found in storage. "
-            "Pass lesson_steps directly or load lesson first.",
-        }
+        store = state.get_lesson_store()
+        lesson = store.load(lesson_name)
+        if lesson:
+            lesson_steps = lesson.to_compiler_steps()
+        else:
+            return {
+                "error": f"Lesson '{lesson_name}' not found in storage. "
+                "Pass lesson_steps directly or save the lesson first.",
+                "available_lessons": store.list_lessons(),
+            }
 
     targets = []
     for step in lesson_steps:
@@ -327,12 +341,21 @@ def _handle_iris_compile(args: dict) -> dict:
     lesson_name = args.get("lesson_name", "")
     checkpoint_interval = args.get("checkpoint_interval", 5)
 
-    # Accept lesson_steps directly (lesson storage integration deferred)
+    # Try loading lesson from storage, fall back to direct lesson_steps
     lesson_steps = args.get("lesson_steps", [])
     if not lesson_steps:
-        return {
-            "error": f"Lesson '{lesson_name}' not found. Pass lesson_steps directly.",
-        }
+        if not lesson_name:
+            return {"error": "lesson_name or lesson_steps is required"}
+        store = state.get_lesson_store()
+        lesson = store.load(lesson_name)
+        if lesson:
+            lesson_steps = lesson.to_compiler_steps()
+        else:
+            return {
+                "error": f"Lesson '{lesson_name}' not found in storage. "
+                "Pass lesson_steps directly or save the lesson first.",
+                "available_lessons": store.list_lessons(),
+            }
 
     plan = compile_batch(
         lesson_steps, state.page_map,
@@ -382,27 +405,148 @@ def _handle_iris_execute(args: dict) -> dict:
 
 
 def _handle_iris_verify(args: dict) -> dict:
-    """Verification placeholder — screenshot + comparison.
+    """Phase 1 of iris_verify: return JS + context for verification.
 
-    Full implementation needs screenshot capture + visual diff.
-    For now returns verification context for the caller to act on.
+    Returns a staleness fingerprint JS to execute plus the expected state
+    so the caller can compare. After executing the JS, call
+    process_verify_result() with the fingerprint + current URL.
     """
     state = get_state()
     expected = args.get("expected_outcome", "")
+    plan_id = args.get("plan_id", "")
 
-    result = {
-        "status": "verify",
-        "has_page_map": state.page_map is not None,
+    # Gather expected state from plan if available
+    plan_context = {}
+    if plan_id and plan_id in state.plans:
+        plan = state.plans[plan_id]
+        plan_context = {
+            "lesson_name": plan.source_lesson,
+            "total_steps": plan.total_steps,
+            "matched_steps": plan.matched_steps,
+        }
+
+    if not state.page_map:
+        return {
+            "status": "execute_js",
+            "js": STALENESS_FINGERPRINT_JS,
+            "callback": "process_verify_result",
+            "expected_outcome": expected,
+            "pre_map_url": None,
+            "pre_element_count": 0,
+            "pre_content_hash": None,
+            "plan_context": plan_context,
+        }
+
+    return {
+        "status": "execute_js",
+        "js": STALENESS_FINGERPRINT_JS,
+        "callback": "process_verify_result",
         "expected_outcome": expected,
-        "instruction": "Take a screenshot and verify the expected outcome. "
-        "If the page has changed, run iris_stale to check map validity.",
+        "pre_map_url": state.page_map.url,
+        "pre_element_count": state.page_map.element_count,
+        "pre_content_hash": state.page_map.content_hash,
+        "pre_map_age": state.page_map.age_seconds,
+        "plan_context": plan_context,
     }
 
-    if state.page_map:
-        result["page_map_url"] = state.page_map.url
-        result["page_map_age"] = state.page_map.age_seconds
 
-    return result
+def process_verify_result(
+    fingerprint_json: str,
+    current_url: str = "",
+    expected_outcome: str = "",
+    pre_map_url: str | None = None,
+    pre_element_count: int = 0,
+    pre_content_hash: str | None = None,
+) -> dict:
+    """Phase 2 of iris_verify: compare post-action state with expectations.
+
+    Args:
+        fingerprint_json: JSON from STALENESS_FINGERPRINT_JS execution.
+        current_url: The current page URL after actions.
+        expected_outcome: What the caller expected to happen.
+        pre_map_url: URL from PageMap before actions.
+        pre_element_count: Element count before actions.
+        pre_content_hash: Content hash before actions.
+
+    Returns:
+        Verification result with checks and confidence.
+    """
+    state = get_state()
+    checks = []
+    issues = []
+
+    # Parse fingerprint
+    try:
+        fingerprint = json.loads(fingerprint_json)
+        post_count = fingerprint.get("element_count", 0)
+        post_hash = fingerprint.get("position_hash", 0)
+    except (json.JSONDecodeError, KeyError):
+        return {
+            "status": "error",
+            "error": "Failed to parse fingerprint JSON",
+            "checks": [],
+        }
+
+    # Check 1: URL change detection
+    url_changed = False
+    if pre_map_url and current_url:
+        url_changed = current_url != pre_map_url
+        checks.append({
+            "check": "url",
+            "before": pre_map_url,
+            "after": current_url,
+            "changed": url_changed,
+        })
+
+    # Check 2: Element count delta
+    count_delta = abs(post_count - pre_element_count) if pre_element_count else 0
+    page_changed = count_delta > 3
+    checks.append({
+        "check": "element_count",
+        "before": pre_element_count,
+        "after": post_count,
+        "delta": count_delta,
+        "significant_change": page_changed,
+    })
+
+    # Check 3: Staleness against existing map
+    staleness_result = None
+    if state.page_map:
+        staleness_result = check_staleness_from_fingerprint(
+            state.page_map, fingerprint_json
+        )
+        checks.append({
+            "check": "staleness",
+            "is_stale": staleness_result.is_stale,
+            "reason": staleness_result.reason,
+            "confidence": staleness_result.confidence,
+        })
+        if staleness_result.is_stale:
+            issues.append("PageMap is stale — re-map recommended before further actions")
+
+    # Determine overall verification confidence
+    # If page changed and we expected it to (navigation), that's good
+    # If page didn't change and we expected it to, that's bad
+    confidence = 0.5  # baseline
+    if url_changed or page_changed:
+        confidence = 0.7  # something happened
+    if staleness_result and not staleness_result.is_stale:
+        confidence = 0.8  # map still valid
+    if not url_changed and not page_changed and pre_map_url:
+        # Nothing changed — may or may not be expected
+        confidence = 0.6
+
+    return {
+        "status": "verified",
+        "checks": checks,
+        "issues": issues,
+        "confidence": round(confidence, 2),
+        "page_changed": url_changed or page_changed,
+        "url_changed": url_changed,
+        "current_url": current_url,
+        "expected_outcome": expected_outcome,
+        "recommendation": "re-map" if (staleness_result and staleness_result.is_stale) else "ok",
+    }
 
 
 def _handle_iris_record(args: dict) -> dict:
@@ -433,10 +577,15 @@ def _handle_iris_record(args: dict) -> dict:
         )
         state.recording = None
 
+        # Auto-save to lesson store
+        store = state.get_lesson_store()
+        saved_path = store.save(lesson)
+
         return {
             "status": "recording_stopped",
             "lesson": lesson.summary(),
             "lesson_data": lesson.to_dict(),
+            "saved_to": str(saved_path),
         }
 
     return {"error": f"Unknown record action: {action}. Use 'start' or 'stop'."}
@@ -484,18 +633,62 @@ TOOL_HANDLERS = {
 }
 
 
+# --- MCP server setup ---
+
+def create_mcp_server():
+    """Create and configure the MCP server with Iris tools.
+
+    Returns the Server instance. Requires the `mcp` package.
+    """
+    from mcp.server import Server
+    from mcp import types
+
+    server = Server("empirica-iris", version="0.1.0")
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        tools = []
+        for td in TOOL_DEFINITIONS:
+            tools.append(types.Tool(
+                name=td["name"],
+                description=td["description"],
+                inputSchema={
+                    "type": "object",
+                    "properties": td.get("parameters", {}),
+                },
+            ))
+        return tools
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
+        result = handle_tool_call(name, arguments)
+        return [types.TextContent(type="text", text=json.dumps(result, indent=2))]
+
+    return server
+
+
 # --- Entry point ---
 
 def main():
     """Entry point for MCP server.
 
     When the mcp package is available, this runs a full MCP stdio server.
-    Otherwise, it prints tool definitions and exits.
+    Otherwise, it prints tool definitions and exits (useful for inspection).
     """
     try:
-        from mcp.server.stdio import stdio_server  # noqa: F811
-        # Full MCP server setup would go here
-        print(json.dumps({"info": "MCP server mode requires mcp package >= 1.0.0"}), file=sys.stderr)
+        from mcp.server.stdio import stdio_server
+        import asyncio
+
+        async def run():
+            server = create_mcp_server()
+            async with stdio_server() as (read_stream, write_stream):
+                await server.run(
+                    read_stream,
+                    write_stream,
+                    server.create_initialization_options(),
+                )
+
+        asyncio.run(run())
     except ImportError:
         print(json.dumps({
             "name": "empirica-iris",

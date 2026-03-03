@@ -96,10 +96,12 @@ TOOL_DEFINITIONS = [
     {
         "name": "iris_verify",
         "phase": "noetic",
-        "description": "Verify the result of a batch execution. "
-        "Takes a screenshot and compares with expected outcome.",
+        "description": "Verify the result of a batch execution or browser action. "
+        "Returns JS to execute for a DOM fingerprint, then process_verify_result() "
+        "compares pre/post state (URL, element count, staleness).",
         "parameters": {
             "expected_outcome": {"type": "string", "default": ""},
+            "plan_id": {"type": "string", "default": ""},
         },
     },
     {
