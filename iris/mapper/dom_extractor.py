@@ -69,12 +69,16 @@ EXTRACT_INTERACTIVE_ELEMENTS_JS = """
   }
 
   function getName(el) {
+    // Check associated <label for="id"> element
+    const labelFor = el.id && document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
     return el.getAttribute('aria-label')
       || el.getAttribute('aria-labelledby') && document.getElementById(el.getAttribute('aria-labelledby'))?.textContent?.trim()
+      || (labelFor && labelFor.textContent?.trim()?.substring(0, 80))
       || el.getAttribute('title')
       || el.getAttribute('placeholder')
       || el.innerText?.trim()?.substring(0, 80)
       || el.getAttribute('alt')
+      || (el.tagName === 'INPUT' && el.value ? el.value : null)
       || el.getAttribute('name')
       || '';
   }
